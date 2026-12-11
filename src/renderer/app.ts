@@ -453,9 +453,9 @@ async function fillAudioDevices() {
   fill(si, devs.filter(d => d.kind === 'audioinput'), S.inDev); fill(so, outputs, S.outDev); fill(sm, outputs, S.monDev);
   S.inDev = si.value; S.outDev = so.value; S.monDev = sm.value;
   si.onchange = () => { S.inDev = si.value; save(); };
-  so.onchange = async () => { S.outDev = so.value; save(); if (ctx) await sinkable(ctx).setSinkId(S.outDev); renderCable(); };
+  so.onchange = async () => { S.outDev = so.value; save(); if (ctx) await sinkable(ctx).setSinkId(S.outDev); renderCable(); void applyMonitor(); };
   sm.onchange = () => { S.monDev = sm.value; save(); void applyMonitor(); };
-  renderCable();
+  renderCable(); void applyMonitor();
 }
 navigator.mediaDevices.addEventListener('devicechange', () => void fillAudioDevices()); // e.g. the user just installed the virtual cable
 
@@ -463,7 +463,7 @@ async function useCable() {
   const c = cableDevice(); if (!c) return;
   S.outDev = c.deviceId; $<HTMLSelectElement>('out').value = c.deviceId; save();
   if (ctx) await sinkable(ctx).setSinkId(S.outDev);
-  renderCable();
+  renderCable(); void applyMonitor();
 }
 function renderCable() {
   const box = $('cable'), c = cableDevice();
@@ -485,9 +485,16 @@ function teardownMonitor() {
   try { monGain?.disconnect(); } catch { /* already gone */ }
   monEl?.pause(); if (monEl) monEl.srcObject = null; monEl = null; monGain = null;
 }
+// the same physical device (the "Default" entry is an alias of the real one, so compare the group too)
+function monitorDuplicatesOutput() {
+  const o = outputs.find(d => d.deviceId === S.outDev), m = outputs.find(d => d.deviceId === S.monDev);
+  return !!o && !!m && (o.deviceId === m.deviceId || (!!o.groupId && o.groupId === m.groupId));
+}
 async function applyMonitor() {
   teardownMonitor();
-  if (!ctx || !fxChain || !S.monitor || !S.monDev) return;
+  const twin = S.monitor && monitorDuplicatesOutput();
+  $('mon-note').hidden = !twin;
+  if (twin || !ctx || !fxChain || !S.monitor || !S.monDev) return; // the voice already plays there; a second copy would only double it
   const dest = ctx.createMediaStreamDestination(); monGain = ctx.createGain(); monGain.gain.value = S.monVol / 100;
   fxChain.output.connect(monGain); monGain.connect(dest);
   const el = new Audio() as NonNullable<typeof monEl>; el.srcObject = dest.stream; monEl = el;
