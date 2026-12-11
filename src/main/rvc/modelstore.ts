@@ -8,6 +8,7 @@ export interface ModelSpec {
   id: string; file: string; title: string;
   size: number; sha256: string; // exact size and SHA-256 of the file; a download that does not match is discarded
   urls: string[];               // mirrors holding byte-identical copies, tried in order
+  optional?: boolean;           // only needed for some voices (RVC v1); not offered until one is used
 }
 
 /** Base models every RVC conversion needs. Both are MIT-licensed upstream (RVC / RMVPE / ContentVec) and are mirrored on Hugging Face. */
@@ -23,9 +24,14 @@ export const MODELS: ModelSpec[] = [
     sha256: 'b3886e7dff1495cda514f94f4680a7b1261e05d6929f5c764cdb17934b413c2a',
     urls: ['https://huggingface.co/ozada/onnx_rvc/resolve/main/vec-768-layer-12.onnx', 'https://huggingface.co/DogManTC/test-rvc-onnx/resolve/main/vec-768-layer-12.onnx'],
   },
+  {
+    id: 'embedder-256', file: 'vec-256-layer-9.onnx', title: 'ContentVec 256 (features for v1 voices)', size: 293348935, optional: true,
+    sha256: '61d0d0598803f74d5a4bcba65ca367571889accc0e86196f0982e8e455d56393',
+    urls: ['https://huggingface.co/ozada/onnx_rvc/resolve/main/vec-256-layer-9.onnx', 'https://huggingface.co/Huxleyy/rvc_onnx_version/resolve/main/baseline/vec-256-layer-9.onnx'],
+  },
 ];
 
-export interface ModelStatus { id: string; title: string; size: number; present: boolean }
+export interface ModelStatus { id: string; title: string; size: number; present: boolean; optional: boolean }
 export interface Progress { id: string; received: number; total: number }
 
 export class ModelStore {
@@ -40,10 +46,11 @@ export class ModelStore {
   status(): ModelStatus[] {
     return this.specs.map(s => {
       const p = join(this.dir, s.file);
-      return { id: s.id, title: s.title, size: s.size, present: existsSync(p) && statSync(p).size === s.size };
+      return { id: s.id, title: s.title, size: s.size, optional: !!s.optional, present: existsSync(p) && statSync(p).size === s.size };
     });
   }
-  missing(): ModelSpec[] { const st = this.status(); return this.specs.filter((_, i) => !st[i].present); }
+  /** Specs that are absent. Without ids, only the ones every voice needs (not the optional ones). */
+  missing(ids?: string[]): ModelSpec[] { const st = this.status(); return this.specs.filter((s, i) => !st[i].present && (ids ? ids.includes(s.id) : !s.optional)); }
 
   async download(spec: ModelSpec, onProgress?: (p: Progress) => void, signal?: AbortSignal): Promise<void> {
     mkdirSync(this.dir, { recursive: true });
@@ -70,7 +77,7 @@ export class ModelStore {
     throw new Error(`could not download ${spec.title}: ${(lastError as Error).message}`);
   }
 
-  async downloadMissing(onProgress?: (p: Progress) => void, signal?: AbortSignal): Promise<void> {
-    for (const spec of this.missing()) await this.download(spec, onProgress, signal);
+  async downloadMissing(onProgress?: (p: Progress) => void, signal?: AbortSignal, ids?: string[]): Promise<void> {
+    for (const spec of this.missing(ids)) await this.download(spec, onProgress, signal);
   }
 }

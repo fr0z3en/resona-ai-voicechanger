@@ -34,7 +34,7 @@ test('audio passes straight through while no voice is loaded', () => {
 });
 
 test('loading a voice without the base models fails with a recognisable error', async () => {
-  await assert.rejects(new Engine(emptyStore(), { onOutput() {} }).loadVoice('whatever.onnx'), /^Error: models-missing/);
+  await assert.rejects(new Engine(emptyStore(), { onOutput() {} }).loadVoice({ path: 'whatever.onnx' }), /^Error: models-missing:rmvpe: RMVPE/);
 });
 
 test('info() reflects the selected device and no voice', async () => {

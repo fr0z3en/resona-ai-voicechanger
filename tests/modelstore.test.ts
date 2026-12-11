@@ -62,3 +62,11 @@ test('status() requires the exact size, so a truncated file counts as missing', 
   assert.equal(store.status()[0].present, true);
   assert.equal(store.missing().length, 0);
 });
+
+test('optional models are not required until a voice asks for them', () => {
+  const d = dir(), req = spec([], { id: 'req', file: 'req.onnx' }), opt = spec([], { id: 'opt', file: 'opt.onnx', optional: true });
+  const store = new ModelStore(d, fetch, [req, opt]);
+  assert.deepEqual(store.missing().map(m => m.id), ['req']);                 // the default list leaves the optional one out
+  assert.deepEqual(store.missing(['opt']).map(m => m.id), ['opt']);          // but it can be asked for by name
+  assert.deepEqual(store.status().map(s => s.optional), [false, true]);
+});

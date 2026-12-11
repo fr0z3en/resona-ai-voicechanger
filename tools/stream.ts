@@ -15,7 +15,9 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 (async () => {
   const device = arg('device', 'cpu')!, models = arg('models', '.models')!, realtime = process.argv.includes('--realtime');
   const wav = readWav(readFileSync(arg('in')!)), in48 = resample(wav.samples, wav.sampleRate, 48000);
-  const [embedder, extractor, voice] = await Promise.all([Embedder.load(join(models, 'vec-768-layer-12.onnx'), device), PitchExtractor.load(join(models, 'rmvpe.onnx'), device), VoiceModel.load(arg('voice')!, device)]);
+  const voice = await VoiceModel.load(arg('voice')!, device); // the voice decides which feature extractor it needs
+  const embedder = await Embedder.load(join(models, voice.dim === 256 ? 'vec-256-layer-9.onnx' : 'vec-768-layer-12.onnx'), device);
+  const extractor = await PitchExtractor.load(join(models, 'rmvpe.onnx'), device);
   const pipe = new RvcPipeline(embedder, extractor, voice);
   const params = { ...defaultParams, chunkMs: Number(arg('chunk', '200')), extraMs: Number(arg('extra', '500')), synthExtraMs: Number(arg('synth', '200')), pitchShift: Number(arg('pitch', '0')) };
 

@@ -17,9 +17,9 @@ const need = (name: string) => arg(name) ?? (() => { throw new Error(`missing --
   const audio16k = resample(wav.samples, wav.sampleRate, 16000);
 
   let t = performance.now();
-  const [embedder, extractor, voice] = await Promise.all([
-    Embedder.load(join(models, 'vec-768-layer-12.onnx'), device), PitchExtractor.load(join(models, 'rmvpe.onnx'), device), VoiceModel.load(need('voice'), device),
-  ]);
+  const voice = await VoiceModel.load(need('voice'), device); // the voice decides which feature extractor it needs
+  const embedder = await Embedder.load(join(models, voice.dim === 256 ? 'vec-256-layer-9.onnx' : 'vec-768-layer-12.onnx'), device); // sessions are created one at a time: in parallel they deadlocked DirectML now and then
+  const extractor = await PitchExtractor.load(join(models, 'rmvpe.onnx'), device);
   console.log(`models loaded on ${device} in ${(performance.now() - t).toFixed(0)} ms, voice sample rate ${voice.sampleRate} Hz`);
 
   const pipe = new RvcPipeline(embedder, extractor, voice);
