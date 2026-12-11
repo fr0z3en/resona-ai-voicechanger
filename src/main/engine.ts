@@ -1,9 +1,16 @@
 import * as ort from 'onnxruntime-node';
 import { execFile } from 'node:child_process';
+import { basename } from 'node:path';
 import os from 'node:os';
 import { promisify } from 'node:util';
-import type { BenchResult, DeviceInfo, EngineConfig, EngineInfo, EngineSel, Vendor } from '../shared/ipc';
+import type { BenchResult, DeviceInfo, EngineConfig, EngineInfo, EngineNotice, EngineSel, EngineStats, Vendor, VoiceInfo } from '../shared/ipc';
 import { BENCH_N, buildMatMulModel } from './onnxbench';
+import { sessionOptions } from './ortutil';
+import { Embedder, PitchExtractor } from './rvc/extractors';
+import type { ModelStore } from './rvc/modelstore';
+import { RvcPipeline } from './rvc/pipeline';
+import { defaultParams, RealtimeConverter } from './rvc/realtime';
+import { VoiceModel } from './rvc/voice';
 
 const run = promisify(execFile);
 
@@ -30,49 +37,93 @@ export async function listDevices(): Promise<DeviceInfo[]> {
   return out;
 }
 
-function sessionOptions(device: string, threads: number, fallback: boolean): ort.InferenceSession.SessionOptions {
-  const eps: ort.InferenceSession.ExecutionProviderConfig[] = [];
-  if (device.startsWith('dml:')) eps.push({ name: 'dml', deviceId: Number(device.slice(4)) });
-  if (device === 'cpu' || fallback) eps.push('cpu');
-  return {
-    executionProviders: eps, graphOptimizationLevel: 'all',
-    // DirectML requires sequential execution and no memory pattern optimisation
-    executionMode: 'sequential', enableMemPattern: false,
-    ...(threads > 0 ? { intraOpNumThreads: threads } : {}),
-  };
+export interface EngineEvents {
+  onOutput: (pcm48k: Float32Array) => void;
+  onNotice?: (n: EngineNotice) => void;
 }
 
+/**
+ * Owns the compute device, the three ONNX sessions (features, pitch, voice) and the live conversion loop.
+ * With no voice loaded, audio passes straight through.
+ */
 export class Engine {
-  private session: ort.InferenceSession | null = null;
-  private modelPath: string | null = null;
-  private modelName: string | null = null;
   private sel: EngineSel = { device: 'cpu', threads: 0 };
   private names = new Map<string, string>();
-  cfg: EngineConfig = { pitch: 0, index: 0.5, f0: 'rmvpe', chunkMs: 80 };
+  private embedder: Embedder | null = null; private pitch: PitchExtractor | null = null;
+  private voice: VoiceModel | null = null; private voicePath: string | null = null; private voiceName = '';
+  private converter: RealtimeConverter | null = null;
+  private chain: Promise<unknown> = Promise.resolve(); // serialises loads so a device change cannot race a voice load
+  cfg: EngineConfig = { pitch: 0, chunkMs: defaultParams.chunkMs };
+
+  constructor(private store: ModelStore, private events: EngineEvents) {}
 
   async devices() { const d = await listDevices(); d.forEach(x => this.names.set(x.id, x.name)); return d; }
 
   info(): EngineInfo {
-    return { device: this.sel.device, deviceName: this.names.get(this.sel.device) ?? this.sel.device, modelLoaded: this.modelName };
+    const voice: VoiceInfo | null = this.voice ? { name: this.voiceName, sampleRate: this.voice.sampleRate } : null;
+    return { device: this.sel.device, deviceName: this.names.get(this.sel.device) ?? this.sel.device, voice };
   }
 
-  async select(sel: EngineSel): Promise<EngineInfo> {
-    this.sel = sel;
-    if (this.modelPath) await this.load(this.modelPath); // re-create the session on the new device
-    return this.info();
+  stats(): EngineStats {
+    const c = this.converter, s = c?.stats;
+    return { active: !!c, chunkMs: c?.params.chunkMs ?? this.cfg.chunkMs, stepMs: s?.stepMs ?? 0, maxMs: s?.maxMs ?? 0, rtf: s?.rtf ?? 0, latencyMs: c ? c.latencyMs : 0, skipped: s?.skipped ?? 0 };
   }
 
-  async load(path: string): Promise<string> {
-    const next = await ort.InferenceSession.create(path, sessionOptions(this.sel.device, this.sel.threads, true));
-    this.session = next; this.modelPath = path;
-    this.modelName = path.split(/[\\/]/).pop() ?? path;
-    return this.modelName;
+  private exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(job, job); this.chain = next.catch(() => undefined); return next;
   }
 
-  configure(cfg: EngineConfig) { this.cfg = cfg; }
+  select(sel: EngineSel): Promise<EngineInfo> {
+    return this.exclusive(async () => {
+      const changed = sel.device !== this.sel.device || sel.threads !== this.sel.threads;
+      this.sel = sel;
+      if (changed && this.voicePath) await this.loadVoiceNow(this.voicePath, this.voiceName);
+      return this.info();
+    });
+  }
 
-  /** Release native resources; onnxruntime threads can otherwise keep the process alive on exit. */
-  async dispose() { const s = this.session; this.session = null; await s?.release(); }
+  loadVoice(path: string): Promise<VoiceInfo> {
+    return this.exclusive(async () => { await this.loadVoiceNow(path, basename(path).replace(/\.onnx$/i, '')); return this.info().voice!; });
+  }
+
+  private async loadVoiceNow(path: string, name: string) {
+    const missing = this.store.missing();
+    if (missing.length) throw new Error(`models-missing: ${missing.map(m => m.title).join(', ')}`);
+    await this.teardown();
+    const { device, threads } = this.sel;
+    try {
+      [this.embedder, this.pitch, this.voice] = await Promise.all([
+        Embedder.load(this.store.path('embedder-768'), device, threads), PitchExtractor.load(this.store.path('rmvpe'), device, threads), VoiceModel.load(path, device, threads)]);
+      if (this.voice.dim !== this.embedder.dim) throw new Error(`voice-unsupported: this voice expects ${this.voice.dim}-dimensional features (RVC v1); only v2 voices (768) are supported`);
+    } catch (e) { await this.teardown(); throw e; }
+    this.voicePath = path; this.voiceName = name;
+    const pipeline = new RvcPipeline(this.embedder!, this.pitch!, this.voice!);
+    // warm up with the real window shape: DirectML compiles kernels on first use and we do not want that to happen mid-sentence
+    const p = { ...defaultParams, chunkMs: this.cfg.chunkMs, pitchShift: this.cfg.pitch };
+    await pipeline.convert(new Float32Array((p.extraMs + p.chunkMs + p.lookMs) * 16), { skipMs: p.extraMs - p.synthExtraMs });
+    this.converter = new RealtimeConverter(pipeline, pcm => this.events.onOutput(pcm), p,
+      (from, to) => { this.cfg.chunkMs = to; this.events.onNotice?.({ kind: 'chunk-raised', from, to }); });
+  }
+
+  unloadVoice() { return this.exclusive(async () => { await this.teardown(); this.voicePath = null; }); }
+
+  private async teardown() {
+    this.converter?.close(); this.converter = null;
+    const parts = [this.embedder, this.pitch, this.voice]; this.embedder = null; this.pitch = null; this.voice = null;
+    await Promise.all(parts.map(p => p?.release()));
+  }
+
+  configure(cfg: EngineConfig) {
+    this.cfg = cfg;
+    if (this.converter) { this.converter.params.pitchShift = cfg.pitch; if (this.converter.params.chunkMs !== cfg.chunkMs) { this.converter.params.chunkMs = cfg.chunkMs; this.converter.reset(); } }
+  }
+
+  reset() { this.converter?.reset(); }
+
+  /** One 20 ms block from the microphone. Never blocks. */
+  push(block: Float32Array) {
+    if (this.converter) this.converter.push(block); else this.events.onOutput(block);
+  }
 
   async benchmark(device: string, threads: number): Promise<BenchResult> {
     try {
@@ -88,6 +139,6 @@ export class Engine {
     } catch (e) { return { error: (e as Error).message }; }
   }
 
-  /** TODO(rvc): ContentVec features + pitch extraction -> synthesizer. Currently identity. */
-  process(block: Float32Array): Float32Array { return block; }
+  /** Release native resources; onnxruntime threads can otherwise keep the process alive on exit. */
+  dispose() { return this.exclusive(() => this.teardown()); }
 }
