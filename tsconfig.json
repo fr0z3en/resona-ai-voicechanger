@@ -4,5 +4,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"], "strict": true, "noEmit": true,
     "skipLibCheck": true, "esModuleInterop": true, "types": ["node"]
   },
-  "include": ["src"]
+  "include": ["src", "tests", "tools"]
 }

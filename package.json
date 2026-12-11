@@ -1,6 +1,6 @@
 {
   "name": "resona",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Real-time AI voice changer (RVC via ONNX) for Windows: Electron + TypeScript, GPU via DirectML, one-click installer",
   "main": "dist/main/main.js",
   "private": true,
@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node build/build.mjs",
     "start": "npm run build && electron .",
-    "test": "node build/test.mjs && node --test --test-force-exit \"dist-test/*.test.js\"",
+    "test": "node build/test.mjs && node --test --test-concurrency=1 --test-force-exit \"dist-test/*.test.js\"",
     "check": "npm run typecheck && npm run build && npm test",
     "dist": "npm run build && electron-builder --win nsis",
     "tools": "node build/tools.mjs"
@@ -32,6 +32,7 @@
     },
     "files": [
       "dist/**",
+      "assets/**",
       "package.json",
       "!**/*.map"
     ],
