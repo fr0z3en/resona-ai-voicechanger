@@ -1,4 +1,4 @@
-import type { Api, DeviceInfo, EngineConfig, F0Method } from '../shared/ipc';
+import type { Api, DeviceInfo, EngineConfig, EngineStats, ModelStatus } from '../shared/ipc';
 import { SAMPLE_RATE } from '../shared/ipc';
 import { FxChain, fxDefaults, type FxState } from './fx';
 import { applyStatic, detectLang, setLang, t, type Key, type Lang } from './i18n';
@@ -7,17 +7,19 @@ declare const vc: Api;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 // ---------- settings (persisted between launches) ----------
-interface Voice { id: string; name: string; path: string; hue: number }
+interface Voice { id: string; name: string; path: string; hue: number; rate?: number }
 interface Settings {
   voices: Voice[]; active: string; inDev: string; outDev: string; gin: number; gout: number; ns: boolean; ec: boolean;
   cfg: EngineConfig; device: string; threads: number; fx: FxState; lang: Lang;
 }
 const defaults: Settings = {
   voices: [], active: 'original', inDev: '', outDev: '', gin: 100, gout: 100, ns: true, ec: false,
-  cfg: { pitch: 0, index: 0.5, f0: 'rmvpe', chunkMs: 80 }, device: '', threads: 0, fx: { ...fxDefaults }, lang: detectLang(),
+  cfg: { pitch: 0, chunkMs: 200 }, device: '', threads: 0, fx: { ...fxDefaults }, lang: detectLang(),
 };
 const S: Settings = { ...defaults, ...JSON.parse(localStorage.getItem('resona') ?? '{}') };
 S.fx = { ...fxDefaults, ...S.fx };
+const CHUNKS = [100, 150, 200, 300, 450, 600, 800, 1200]; // the last two are only ever chosen by the automatic back-off
+S.cfg = { pitch: Number(S.cfg.pitch) || 0, chunkMs: CHUNKS.includes(S.cfg.chunkMs) ? S.cfg.chunkMs : 200 }; // also drops keys left by older versions
 const save = () => localStorage.setItem('resona', JSON.stringify(S));
 
 // ---------- helpers ----------
@@ -56,6 +58,7 @@ document.querySelectorAll<HTMLButtonElement>('.nav').forEach(b => b.onclick = ()
 });
 
 // ---------- engine ----------
+let setChunk: (ms: number) => void = () => {};
 let pushTimer = 0;
 const pushCfg = () => { clearTimeout(pushTimer); pushTimer = window.setTimeout(() => void vc.configure(S.cfg), 60); };
 let devices: DeviceInfo[] = [];
@@ -100,7 +103,8 @@ async function chooseDevice(id: string) {
   S.device = id; save(); renderDevices();
   const info = await vc.selectDevice({ device: S.device, threads: S.threads });
   showEngine(info.deviceName);
-  toast(t('toast.engine', { n: info.deviceName }));
+  if (id === 'cpu' && S.cfg.chunkMs < 600) { setChunk(600); toast(t('toast.cpuChunk', { n: 600 })); }
+  else toast(t('toast.engine', { n: info.deviceName }));
 }
 let engineShort = '';
 function showEngine(name: string) {
@@ -167,8 +171,9 @@ function renderFx() {
 // ---------- audio graph ----------
 let ctx: AudioContext | null = null;
 let stream: MediaStream | null = null;
-let inGain: GainNode, outGain: GainNode, anIn: AnalyserNode, anOut: AnalyserNode;
-let lastMs = 0;
+let inGain: GainNode, outGain: GainNode;
+let anIn: AnalyserNode | undefined, anOut: AnalyserNode | undefined; // undefined until the graph is fully built (start() awaits the microphone first)
+let playNode: AudioWorkletNode | null = null;
 const sinkable = (c: AudioContext) => c as AudioContext & { setSinkId(id: string): Promise<void> };
 
 async function start() {
@@ -180,22 +185,20 @@ async function start() {
   });
   const cap = new AudioWorkletNode(ctx, 'capture'), play = new AudioWorkletNode(ctx, 'play');
   inGain = ctx.createGain(); outGain = ctx.createGain();
-  anIn = ctx.createAnalyser(); anOut = ctx.createAnalyser(); anIn.fftSize = anOut.fftSize = 1024;
-  anOut.smoothingTimeConstant = 0.78;
+  const aIn = ctx.createAnalyser(), aOut = ctx.createAnalyser(); aIn.fftSize = aOut.fftSize = 1024;
+  aOut.smoothingTimeConstant = 0.78;
   fxChain = new FxChain(ctx); fxChain.set(S.fx);
   ctx.createMediaStreamSource(stream).connect(inGain);
-  inGain.connect(anIn); inGain.connect(cap);
-  play.connect(fxChain.input); fxChain.output.connect(outGain); outGain.connect(anOut); outGain.connect(ctx.destination);
+  inGain.connect(aIn); inGain.connect(cap);
+  play.connect(fxChain.input); fxChain.output.connect(outGain); fxChain.output.connect(aOut); outGain.connect(ctx.destination); // the visualiser shows the voice even when the volume is turned down
   applyGains();
-  let busy = false;
-  cap.port.onmessage = async (e: MessageEvent<Float32Array>) => {
-    if (busy) return; // engine is behind: drop the block so latency never accumulates
-    busy = true; const t0 = performance.now();
-    try { play.port.postMessage(await vc.process(e.data)); } finally { busy = false; }
-    lastMs = lastMs * 0.8 + (performance.now() - t0) * 0.2;
-  };
+  anIn = aIn; anOut = aOut; // publish only now that every node exists
+  playNode = play; margin = -1;
+  cap.port.onmessage = (e: MessageEvent<Float32Array>) => vc.pushAudio(e.data); // fire and forget: the engine never blocks the audio thread
 }
-function stop() { stream?.getTracks().forEach(t => t.stop()); void ctx?.close(); ctx = null; stream = null; fxChain = null; lastMs = 0; }
+function stop() { stream?.getTracks().forEach(t => t.stop()); void ctx?.close(); ctx = null; stream = null; fxChain = null; playNode = null; anIn = anOut = undefined; void vc.reset(); }
+vc.onAudio(pcm => playNode?.port.postMessage(pcm));
+let margin = -1; // playback safety margin last sent to the worklet (ms)
 function applyGains() { if (ctx) { inGain.gain.value = S.gin / 100; outGain.gain.value = S.gout / 100; } }
 
 const orb = $('toggle');
@@ -222,9 +225,10 @@ const level = (an: AnalyserNode | undefined) => {
 };
 let phase = 0, glow = 0;
 function frame() {
+  requestAnimationFrame(frame); // schedule first: one bad frame must never stop the loop
   const W = cv.width, C = W / 2, N = 120, r0 = 132;
   g.clearRect(0, 0, W, W);
-  const live = !!ctx; if (live) anOut.getByteFrequencyData(freq);
+  const live = !!(ctx && anOut); if (live) anOut!.getByteFrequencyData(freq);
   phase += 0.012;
   const lv = level(anOut); glow += (lv - glow) * 0.15;
   const halo = g.createRadialGradient(C, C, r0 * 0.6, C, C, r0 + 190);
@@ -243,18 +247,32 @@ function frame() {
   }
   const mi = $('m-in'), mo = $('m-out');
   mi.style.width = `${level(anIn) * 100}%`; mo.style.width = `${lv * 100}%`;
-  requestAnimationFrame(frame);
 }
-setInterval(() => {
-  const lat = Math.round(S.cfg.chunkMs + lastMs);
+let stats: EngineStats | null = null;
+function renderStats() {
+  const s = stats, load = $('t-load');
+  const converting = !!(ctx && s?.active && s.stepMs > 0);
+  // end-to-end estimate: wait for a block + look-ahead, convert it, then the playback safety margin
+  const lat = !ctx ? 0 : s?.active ? Math.round(s.latencyMs + s.stepMs + Math.max(margin, 40)) : 40;
   $('pill-latency').textContent = ctx ? `≈ ${lat} ${t('ms')}` : `— ${t('ms')}`;
-  $('t-lat').textContent = ctx ? `≈ ${lat} ${t('ms')}` : '—'; $('t-chunk').textContent = `${S.cfg.chunkMs} ${t('ms')}`;
-}, 400);
+  $('t-lat').textContent = ctx ? `≈ ${lat} ${t('ms')}` : '—';
+  load.className = converting ? (s!.rtf > 0.95 ? 'bad' : s!.rtf > 0.7 ? 'warn' : '') : '';
+  load.textContent = converting ? `${Math.round(s!.rtf * 100)}%` : '—';
+}
+vc.onStats(s => {
+  stats = s;
+  if (s.active && s.stepMs > 0) { // jitter in step time is what the playback margin has to absorb
+    const want = Math.min(150, Math.max(40, Math.round(s.maxMs - s.stepMs + 30)));
+    if (Math.abs(want - margin) > 10) { margin = want; playNode?.port.postMessage({ margin }); }
+  }
+  renderStats();
+});
+setInterval(renderStats, 400);
 
 // ---------- voices ----------
 const ORIGINAL: Voice = { id: 'original', name: '', path: '', hue: 220 }; // name is shown via t('now.original')
 const vname = (v: Voice) => (v.id === 'original' ? t('now.original') : v.name);
-const vkind = (v: Voice) => (v.path ? t('voice.kind') : t('now.passthrough'));
+const vkind = (v: Voice) => (v.path ? (v.rate ? t('voice.rate', { khz: +(v.rate / 1000).toFixed(1) }) : t('voice.kind')) : t('now.passthrough'));
 function renderVoices() {
   const list = $('voice-list'); list.replaceChildren();
   for (const v of [ORIGINAL, ...S.voices]) {
@@ -270,18 +288,52 @@ function renderVoices() {
     el.onclick = () => void selectVoice(v); list.append(el);
   }
 }
-async function selectVoice(v: Voice) {
+const cleanError = (e: unknown) => (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+type LoadResult = 'ok' | 'models-missing' | 'error';
+async function selectVoice(v: Voice): Promise<LoadResult> {
   try {
-    if (v.path) { toast(t('toast.loading', { n: v.name })); await vc.loadModel(v.path); }
+    if (v.path) { toast(t('toast.loading', { n: v.name })); v.rate = (await vc.loadVoice(v.path)).sampleRate; }
+    else await vc.unloadVoice();
     S.active = v.id; save(); renderVoices(); refreshNow();
     if (v.path) toast(t('toast.ready', { n: v.name }));
-  } catch (e) { toast(t('toast.modelFail', { e: (e as Error).message }), true); }
+    return 'ok';
+  } catch (e) {
+    const msg = cleanError(e);
+    if (msg.startsWith('models-missing')) { await refreshModels(); toast(t('toast.needModels'), true); return 'models-missing'; }
+    toast(t('toast.modelFail', { e: msg }), true); return 'error';
+  }
 }
 async function addVoice(picked?: { name: string; path: string }) {
   const p = picked ?? await vc.pickModel(); if (!p) return;
   const v: Voice = { id: crypto.randomUUID(), name: p.name, path: p.path, hue: Math.floor(Math.random() * 360) };
-  S.voices.push(v); await selectVoice(v);
+  S.voices.push(v);
+  if ((await selectVoice(v)) === 'error') { S.voices = S.voices.filter(x => x.id !== v.id); save(); renderVoices(); } // a file the engine rejects is not kept in the list
+  else save();
 }
+
+// ---------- base models (download on demand) ----------
+let modelStatus: ModelStatus[] = []; const got = new Map<string, number>();
+async function refreshModels() { modelStatus = await vc.modelsStatus(); renderModels(); }
+function renderModels(downloading = false) {
+  const missing = modelStatus.filter(m => !m.present);
+  $('models').hidden = missing.length === 0;
+  $('models-text').textContent = t('models.need', { mb: Math.round(missing.reduce((n, m) => n + m.size, 0) / 1e6) });
+  $('models-go').hidden = downloading; $('models-cancel').hidden = !downloading; $('models-bar').hidden = !downloading;
+}
+vc.onModelProgress(p => {
+  got.set(p.id, p.received);
+  const total = modelStatus.filter(m => !m.present).reduce((n, m) => n + m.size, 0) || 1;
+  const done = [...got.values()].reduce((n, v) => n + v, 0), pct = Math.min(100, Math.round((done / total) * 100));
+  $('models-fill').style.width = `${pct}%`; $('models-text').textContent = t('models.progress', { pct });
+});
+$('models-go').onclick = async () => {
+  got.clear(); renderModels(true);
+  try {
+    await vc.downloadModels(); await refreshModels(); toast(t('models.ready'));
+    const act = S.voices.find(v => v.id === S.active); if (act) await selectVoice(act); // load the voice that was waiting for the models
+  } catch (e) { await refreshModels(); const msg = cleanError(e); if (!/abort/i.test(msg)) toast(t('models.failed', { e: msg }), true); }
+};
+$('models-cancel').onclick = () => void vc.cancelDownload();
 $('add-voice').onclick = () => void addVoice();
 addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('drag'); });
 addEventListener('dragleave', () => document.body.classList.remove('drag'));
@@ -314,7 +366,7 @@ function refreshNow() {
 function applyLang() {
   setLang(S.lang); applyStatic();
   $('lang').textContent = S.lang === 'ru' ? 'EN' : 'RU'; // the button shows the language you will switch to
-  refreshTitle(); refreshNow(); renderVoices(); renderFx(); renderDevices(); setRunning(!!ctx);
+  refreshTitle(); refreshNow(); renderVoices(); renderFx(); renderDevices(); renderModels(); setRunning(!!ctx);
   document.querySelectorAll<HTMLButtonElement>('#chunk button').forEach(b => { b.textContent = `${b.dataset.v} ${t('ms')}`; });
   $('o-threads').textContent = S.threads === 0 ? t('eng.auto') : String(S.threads);
   $('pill-engine').lastElementChild!.textContent = engineShort || t('pill.loading');
@@ -327,13 +379,13 @@ async function init() {
   bindRange($<HTMLInputElement>('gin'), $('o-gin'), v => `${v}%`, () => S.gin, v => { S.gin = v; applyGains(); });
   bindRange($<HTMLInputElement>('gout'), $('o-gout'), v => `${v}%`, () => S.gout, v => { S.gout = v; applyGains(); });
   bindRange($<HTMLInputElement>('pitch'), $('o-pitch'), v => (v > 0 ? `+${v}` : String(v)), () => S.cfg.pitch, v => { S.cfg.pitch = v; syncPresets(); pushCfg(); });
-  bindRange($<HTMLInputElement>('index'), $('o-index'), v => `${v}%`, () => Math.round(S.cfg.index * 100), v => { S.cfg.index = v / 100; pushCfg(); });
   bindRange($<HTMLInputElement>('threads'), $('o-threads'), v => (v === 0 ? t('eng.auto') : String(v)), () => S.threads, v => { S.threads = v; });
   $('threads').onchange = () => void chooseDevice(S.device); // recreate the session with the new thread count
-  seg('f0', S.cfg.f0, v => { S.cfg.f0 = v as F0Method; save(); pushCfg(); });
-  const modeOf = (v: string) => (['40', '80', '200'].includes(v) ? v : '');
-  const markChunk = seg('chunk', String(S.cfg.chunkMs), v => { S.cfg.chunkMs = +v as EngineConfig['chunkMs']; markMode(modeOf(String(S.cfg.chunkMs))); save(); pushCfg(); });
-  const markMode = seg('mode', modeOf(String(S.cfg.chunkMs)), v => { S.cfg.chunkMs = +v as EngineConfig['chunkMs']; markChunk(v); save(); pushCfg(); });
+  const modeOf = (v: string) => (['150', '200', '300'].includes(v) ? v : '');
+  const markChunk = seg('chunk', String(S.cfg.chunkMs), v => { S.cfg.chunkMs = +v; markMode(modeOf(v)); save(); pushCfg(); });
+  const markMode = seg('mode', modeOf(String(S.cfg.chunkMs)), v => { S.cfg.chunkMs = +v; markChunk(v); save(); pushCfg(); });
+  setChunk = (ms: number) => { S.cfg.chunkMs = ms; markChunk(String(ms)); markMode(modeOf(String(ms))); save(); pushCfg(); };
+  vc.onNotice(n => { if (n.kind === 'chunk-raised') { S.cfg.chunkMs = n.to; markChunk(String(n.to)); markMode(modeOf(String(n.to))); save(); toast(t('toast.chunkRaised', { from: n.from, to: n.to })); } });
   for (const key of ['ns', 'ec'] as const) {
     const el = $<HTMLInputElement>(key); el.checked = S[key];
     el.onchange = () => { S[key] = el.checked; save(); if (ctx) toast(t('toast.restart')); };
@@ -348,8 +400,10 @@ async function init() {
   devices = await vc.listDevices();
   if (!devices.some(d => d.id === S.device)) S.device = (devices.find(d => d.kind === 'gpu') ?? devices[0]).id;
   renderDevices(); await chooseDevice(S.device);
-  await fillAudioDevices(); pushCfg();
-  const act = [ORIGINAL, ...S.voices].find(v => v.id === S.active) ?? ORIGINAL; await selectVoice(act);
+  await fillAudioDevices(); pushCfg(); await refreshModels();
+  const act = [ORIGINAL, ...S.voices].find(v => v.id === S.active) ?? ORIGINAL;
+  // a saved voice that cannot be loaded (moved file, unsupported model) must not stay selected while audio passes through unprocessed
+  if ((await selectVoice(act)) === 'error') { S.active = ORIGINAL.id; save(); renderVoices(); refreshNow(); }
   requestAnimationFrame(frame);
 }
 void init();

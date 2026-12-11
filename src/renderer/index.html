@@ -28,6 +28,12 @@
     <section class="page on" id="page-studio">
       <aside class="card voices">
         <div class="card-head"><h2 data-i18n="voices.title"></h2><button class="icon-btn" id="add-voice" data-i18n-title="voices.add">＋</button></div>
+        <div class="models" id="models" hidden>
+          <b data-i18n="models.title"></b>
+          <p id="models-text"></p>
+          <div class="progress" id="models-bar" hidden><i id="models-fill"></i></div>
+          <div class="row"><button class="btn" id="models-go" data-i18n="models.download"></button><button class="btn ghost" id="models-cancel" data-i18n="models.cancel" hidden></button></div>
+        </div>
         <div class="voice-list" id="voice-list"></div>
         <p class="hint" data-i18n-html="voices.hint"></p>
       </aside>
@@ -47,7 +53,7 @@
         <div class="tiles">
           <div class="tile"><span data-i18n="tile.latency"></span><b id="t-lat">—</b></div>
           <div class="tile"><span data-i18n="tile.device"></span><b id="t-dev">—</b></div>
-          <div class="tile"><span data-i18n="tile.block"></span><b id="t-chunk">—</b></div>
+          <div class="tile"><span data-i18n="tile.load"></span><b id="t-load">—</b></div>
           <div class="tile"><span data-i18n="tile.levels"></span><div class="mini"><i id="m-in"></i><i id="m-out"></i></div></div>
         </div>
       </section>
@@ -60,7 +66,6 @@
         <label class="slider"><span data-i18n="set.gout"></span><output id="o-gout">100%</output><input type="range" id="gout" min="0" max="200" value="100"></label>
         <h3 data-i18n="set.voice"></h3>
         <label class="slider"><span data-i18n="set.pitch"></span><output id="o-pitch">0</output><input type="range" id="pitch" min="-24" max="24" step="1" value="0"></label>
-        <label class="slider"><span data-i18n="set.index"></span><output id="o-index">50%</output><input type="range" id="index" min="0" max="100" value="50"></label>
         <h3 data-i18n="set.mic"></h3>
         <label class="switch"><input type="checkbox" id="ns" checked><i></i><span data-i18n="set.ns"></span></label>
         <label class="switch"><input type="checkbox" id="ec"><i></i><span data-i18n="set.ec"></span></label>
@@ -84,13 +89,12 @@
         <div class="card cols2">
           <div>
             <h3 data-i18n="eng.mode"></h3>
-            <div class="seg" id="mode"><button data-v="40" data-i18n="eng.low"></button><button data-v="80" class="on" data-i18n="eng.bal"></button><button data-v="200" data-i18n="eng.q"></button></div>
+            <div class="seg" id="mode"><button data-v="150" data-i18n="eng.low"></button><button data-v="200" class="on" data-i18n="eng.bal"></button><button data-v="300" data-i18n="eng.q"></button></div>
             <h3 data-i18n="eng.chunk"></h3>
-            <div class="seg" id="chunk"><button data-v="40">40 ms</button><button data-v="80" class="on">80 ms</button><button data-v="120">120 ms</button><button data-v="200">200 ms</button></div>
+            <div class="seg" id="chunk"><button data-v="100">100 ms</button><button data-v="150">150 ms</button><button data-v="200" class="on">200 ms</button><button data-v="300">300 ms</button><button data-v="450">450 ms</button><button data-v="600">600 ms</button><button data-v="800">800 ms</button></div>
+            <p class="hint" data-i18n="eng.chunkHint"></p>
           </div>
           <div>
-            <h3 data-i18n="eng.f0"></h3>
-            <div class="seg" id="f0"><button data-v="rmvpe" class="on">RMVPE</button><button data-v="crepe">CREPE</button><button data-v="harvest">Harvest</button></div>
             <h3 data-i18n="eng.threads"></h3>
             <label class="slider"><span data-i18n="eng.threadsFor"></span><output id="o-threads"></output><input type="range" id="threads" min="0" max="16" value="0"></label>
           </div>

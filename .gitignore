@@ -4,3 +4,5 @@ release/
 *.onnx
 *.pth
 dist-test/
+.models/
+dist-tools/

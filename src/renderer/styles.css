@@ -122,3 +122,11 @@ input[type=range]:hover::-webkit-slider-thumb{box-shadow:0 0 0 7px rgba(139,92,2
 .toast{position:fixed;z-index:9;left:50%;bottom:24px;transform:translate(-50%,20px);opacity:0;pointer-events:none;background:#1b1e29;border:1px solid var(--line2);padding:11px 18px;border-radius:13px;transition:.25s}
 .toast.show{opacity:1;transform:translate(-50%,0)} .toast.err{border-color:var(--bad)}
 @media (max-width:1100px){#page-studio{grid-template-columns:230px 1fr 290px}}
+
+/* base-model download banner */
+.models{border:1px solid var(--line2);border-radius:14px;padding:14px;margin-bottom:12px;background:linear-gradient(135deg,rgba(139,92,246,.16),rgba(34,211,238,.08))}
+.models[hidden],.progress[hidden],.models .btn[hidden]{display:none}
+.models b{display:block;margin-bottom:6px} .models p{margin:0 0 10px;color:var(--mute);font-size:12px;line-height:1.5}
+.models .row{display:flex;gap:8px} .btn.ghost{background:transparent}
+.progress{height:6px;border-radius:6px;background:rgba(255,255,255,.1);overflow:hidden;margin-bottom:10px} .progress i{display:block;height:100%;width:0;background:var(--grad);transition:width .15s}
+.tile b.warn{color:#facc15} .tile b.bad{color:var(--bad)}
