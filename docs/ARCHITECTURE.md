@@ -64,16 +64,74 @@ front must not starve the audio path.
 ### Voice model contract
 
 `VoiceModel.load` checks for RVC's ONNX inputs and refuses anything else with a readable message. It reads the feature
-size from the `phone` input; 256 (RVC v1) is rejected, 768 (v2) is accepted. The output sample rate is *measured*: one
-short inference gives samples per 10 ms frame, which also warms the session up.
+size from the `phone` input: 256 means RVC v1 and 768 means v2, and that decides which feature network the engine loads
+(`vec-256-layer-9` or `vec-768-layer-12`). The output sample rate is *measured*: one short inference gives samples per
+10 ms frame, which also warms the session up. Voices trained without pitch have no `pitch` input and are refused.
 
 ## Model management (`rvc/modelstore.ts`)
 
-Two base models (RMVPE and ContentVec-768, ≈ 739 MB) are described by a manifest with **exact size, SHA-256 and several
-byte-identical mirrors**. A download streams into `<file>.part` while hashing, is checked against the manifest and
+Three base models are described by a manifest with **exact size, SHA-256 and several byte-identical mirrors**: RMVPE and
+ContentVec-768 (≈ 739 MB together, needed by every voice) and ContentVec-256 (≈ 293 MB, `optional`, only for RVC v1 voices).
+An optional model is not offered until a voice asks for it: the engine's error names the missing ids
+(`models-missing:<ids>: <titles>`) and the UI adds exactly those to the download. A download streams into `<file>.part` while hashing, is checked against the manifest and
 only then renamed. A failed mirror falls through to the next; a failed hash deletes the partial file. `status()`
 treats a file as present only if its size matches. The main process uses Electron's `net.fetch` (system proxy aware);
 the store takes any `fetch`, which is how the tests drive it from a local HTTP server.
+
+## Voice library (`src/main/voices.ts`)
+
+The library is the set of voices the user added. It lives in the main process, next to the files, as `voices.json` plus a
+folder per voice (`voice.onnx`, optional `voice.index`); the renderer only shows it and edits it through `voicesUpdate`.
+
+- **Import** accepts files, folders and zips in any mix. A zip is unpacked by our own reader into a temporary folder;
+  entries whose resolved path would leave that folder are dropped (zip-slip) and reported. Files are grouped by folder,
+  then each model gets the `.index` and picture whose name contains the model's name, or the only one beside a single model.
+- **`.onnx`** is checked by reading only the graph's input names and the width of `phone` (the 110 MB of weights are skipped
+  over, not loaded); **`.pth`** is converted (next section). Either way the result is a plain ONNX file in the library.
+- **De-duplication** by SHA-256 of the source file: adding the same file again returns the voice that is already there.
+- **Per voice:** name, picture (a 128 px data URL; the renderer crops and scales it, the main process validates the prefix and
+  size), pitch, index rate. Values are clamped on the main side. The sample rate and version are filled in the first time the
+  voice is loaded.
+
+## Importing a `.pth` without PyTorch (`src/main/convert`)
+
+**Reading** (`torchpth.ts`): a PyTorch checkpoint is a zip holding `data.pkl` and one raw file per tensor. The pickle is run by
+a small interpreter, never by Python. It implements the opcodes such files use and exactly three callables
+(`OrderedDict`, `_rebuild_tensor_v2`, `_rebuild_parameter`); any other global, for example `os.system`, throws before anything
+runs. Tensors can be float32 (copied as a block), float16 or bfloat16 (converted), and non-contiguous views are read by stride.
+
+**Converting** (`template.ts`, `pth.ts`): an exported RVC synthesizer has the same graph for every voice of one sample rate,
+and every initializer keeps its PyTorch parameter name. A *template* is such a model with the weight data removed
+(`makeTemplate`: 0.77 MB, 70 KB gzipped, committed in `assets/templates`). `fillTemplate` rewrites the ONNX protobuf, replacing
+each initializer by the checkpoint tensor of the same name and checking its shape. Two shapes may differ: the speaker table
+`emb_g.weight` and the feature width `enc_p.emb_phone.weight`; the latter is also patched into the graph's `phone` input, which is
+how one template serves both v1 (256) and v2 (768). Extra checkpoint entries (the training-only posterior encoder `enc_q.*`) are
+ignored; a missing or mis-shaped parameter fails with its name. The template is chosen from the sample rate in `config` (or `sr`).
+
+Why this is trusted: filling each template with its own model's weights reproduces the exported file **byte for byte** (v2 at 40 and
+48 kHz, v1 at 40 kHz on the 40 kHz template), and real PyTorch checkpoints converted this way run through the whole pipeline.
+Templates exist for 40 and 48 kHz; the 32 kHz graph has an extra upsampling stage and cannot be derived from them.
+
+## Retrieval (`src/main/rvc/faiss.ts`)
+
+RVC's `.index` is a faiss `IndexIVFFlat`: `nlist` cluster centres, and for each cluster the feature vectors that belong to it.
+`VoiceIndex.parse` reads the file layout directly (fourccs `IwFl`, `IxF2`, `ilar`; both `full` and `sprs` list tables) and keeps the
+vectors in one `Float32Array`. `retrieve` finds, for each query feature, the `nprobe` closest clusters, takes the 8 nearest vectors in
+them and returns their average weighted by the inverse squared distance, as RVC does. The expensive part, the distance from every
+query to every centre, is one `Gemm` on ONNX Runtime built with the same hand-written protobuf encoder as the benchmark. In the
+pipeline the result is blended with the original features by the index rate, and where there is no pitch (breaths, consonants)
+the original is kept more strongly (`protect`, default 0.33), exactly as RVC does. Only the frames that reach the synthesizer are looked up.
+
+## Virtual microphone and monitor
+
+The converted audio leaves through the output device chosen in the UI. To be heard in Discord it must go to a virtual cable. The
+renderer lists output devices, recognises a cable by its label, offers to select it, and the *Connect* page keeps a three-item
+checklist (cable present, output set to it, voice running) up to date as devices come and go (`devicechange`). The only
+links the renderer can open are four named ones, resolved in the main process.
+
+*Hear myself* sends the same post-effects signal to a second device. An `AudioContext` has a single output, so the signal goes
+through a `MediaStreamAudioDestinationNode` into an `<audio>` element whose `setSinkId` is the monitor device. This adds the
+latency of a media element, which is acceptable for monitoring and does not affect what the other side hears.
 
 ## Engine and devices (`src/main/engine.ts`)
 
@@ -82,7 +140,8 @@ the store takes any `fetch`, which is how the tests drive it from a local HTTP s
 - Voice loading adds the CPU as a fallback provider so a model the GPU rejects still runs. The benchmark does **not**,
   so a failing GPU is reported as failing.
 - Loads and device changes are serialised so a device switch cannot race a voice load; changing device re-creates all
-  three sessions.
+  sessions. **Sessions are created one after another**: creating several in parallel on the same DirectML device was seen to
+  deadlock now and then. A voice load fails early if the RMVPE model is missing, before spending seconds on the voice.
 - Device list: `Win32_VideoController` via PowerShell (virtual adapters filtered) plus the CPU. DirectML adapter indices
   follow DXGI order, which normally matches but is not guaranteed to; the benchmark is the source of truth.
 
@@ -122,11 +181,14 @@ has been tried.
   integration test on the real networks.
 - **Objective end-to-end check** (`tools/compare.ts`): run the output back through RMVPE and compare with the input —
   pitch-contour correlation, median pitch error against the requested shift, loudness-envelope correlation, and a
-  roughness ratio at the chunk joins. Results on a 10 s speech sample: correlation 0.96–0.98, median error ≤ 0.08
-  semitone, +5 semitone request → +5.000, join roughness 0.73 (joins smoother than the average signal).
+  roughness ratio at the chunk joins. Results on a 10 s speech sample: correlation 0.96–0.99, median error ≤ 0.08
+  semitone, +5 semitone request → +5.000, join roughness 0.73 (joins smoother than the average signal). The same figures
+  hold for v1 and v2 voices at 40 and 48 kHz that came from `.onnx`, `.pth`, a folder with an index, and a zip.
 - **The running app**: `RESONA_E2E` makes Chromium play a wav as the microphone, loads a voice through the real UI path,
-  and records everything the engine emits. The same pitch check on that recording gives a correlation of 0.963.
-  Not done: listening tests, other voices, other sample rates.
+  and records everything the engine emits. The same pitch check on that recording gives a correlation of 0.96–0.99.
+  `RESONA_E2E_IMPORT` first imports voices (a `.pth` package, a folder with an index, a zip) so the whole *add a voice → select it →
+  speak* path is exercised, in the dev build and in the packaged `.exe`.
+  Not done: listening tests, voices trained and published by the community, a real call through a virtual cable.
 
 ## UI
 
@@ -148,7 +210,8 @@ Environment variables read by the main process (all inert unless set):
 | Variable | Effect |
 |---|---|
 | `RESONA_MODELS` | models folder (default: `<userData>/models`) |
+| `RESONA_VOICES` | voice library folder (default: `<userData>/voices`) |
 | `RESONA_SHOT=<png>` | screenshot the window and close; with `RESONA_PAGE=fx\|engine`, `RESONA_LANG=ru\|en`, `RESONA_BENCH=1`, `RESONA_EVAL=<js>`, `RESONA_WAIT=<ms>` |
-| `RESONA_E2E=<wav>` | Chromium fake microphone plays the wav; with `RESONA_E2E_VOICE`, `RESONA_E2E_OUT`, `RESONA_E2E_SHOT`, `RESONA_E2E_SHOT_AT`, `RESONA_E2E_SECONDS`, `RESONA_E2E_WAIT_VOICE` |
+| `RESONA_E2E=<wav>` | Chromium fake microphone plays the wav; with `RESONA_E2E_VOICE`, `RESONA_E2E_OUT`, `RESONA_E2E_SHOT`, `RESONA_E2E_SHOT_AT`, `RESONA_E2E_SECONDS`, `RESONA_E2E_WAIT_VOICE`, `RESONA_E2E_IMPORT=<a;b;c>` (import before the window opens), `RESONA_E2E_PICK=<n>` (click the n-th voice card; 0 is Original) |
 
 Command-line tools are in `tools/` (see the README).
