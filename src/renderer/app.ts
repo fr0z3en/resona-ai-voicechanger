@@ -1,4 +1,4 @@
-import type { Api, DeviceInfo, EngineConfig, EngineStats, ModelStatus } from '../shared/ipc';
+import type { Api, DeviceInfo, EngineConfig, EngineStats, LibraryVoice, ModelStatus } from '../shared/ipc';
 import { SAMPLE_RATE } from '../shared/ipc';
 import { FxChain, fxDefaults, type FxState } from './fx';
 import { applyStatic, detectLang, setLang, t, type Key, type Lang } from './i18n';
@@ -7,19 +7,22 @@ declare const vc: Api;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
 // ---------- settings (persisted between launches) ----------
-interface Voice { id: string; name: string; path: string; hue: number; rate?: number }
 interface Settings {
-  voices: Voice[]; active: string; inDev: string; outDev: string; gin: number; gout: number; ns: boolean; ec: boolean;
+  active: string;                       // id of the selected library voice, or 'original'
+  inDev: string; outDev: string; monitor: boolean; monDev: string; monVol: number;
+  gin: number; gout: number; ns: boolean; ec: boolean;
   cfg: EngineConfig; device: string; threads: number; fx: FxState; lang: Lang;
 }
 const defaults: Settings = {
-  voices: [], active: 'original', inDev: '', outDev: '', gin: 100, gout: 100, ns: true, ec: false,
-  cfg: { pitch: 0, chunkMs: 200 }, device: '', threads: 0, fx: { ...fxDefaults }, lang: detectLang(),
+  active: 'original', inDev: '', outDev: '', monitor: false, monDev: '', monVol: 100, gin: 100, gout: 100, ns: true, ec: false,
+  cfg: { pitch: 0, chunkMs: 200, indexRate: 0 }, device: '', threads: 0, fx: { ...fxDefaults }, lang: detectLang(),
 };
 const S: Settings = { ...defaults, ...JSON.parse(localStorage.getItem('resona') ?? '{}') };
+delete (S as unknown as { voices?: unknown }).voices; // older versions kept the voice list here; it now lives in the library
 S.fx = { ...fxDefaults, ...S.fx };
 const CHUNKS = [100, 150, 200, 300, 450, 600, 800, 1200]; // the last two are only ever chosen by the automatic back-off
-S.cfg = { pitch: Number(S.cfg.pitch) || 0, chunkMs: CHUNKS.includes(S.cfg.chunkMs) ? S.cfg.chunkMs : 200 }; // also drops keys left by older versions
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+S.cfg = { pitch: clamp(Math.round(Number(S.cfg.pitch)) || 0, -24, 24), chunkMs: CHUNKS.includes(S.cfg.chunkMs) ? S.cfg.chunkMs : 200, indexRate: clamp(Number(S.cfg.indexRate) || 0, 0, 1) }; // also drops keys left by older versions
 const save = () => localStorage.setItem('resona', JSON.stringify(S));
 
 // ---------- helpers ----------
@@ -40,16 +43,18 @@ function seg(id: string, value: string, on: (v: string) => void) {
   box.onclick = (e) => { const b = (e.target as HTMLElement).closest('button'); if (b?.dataset.v) { mark(b.dataset.v); on(b.dataset.v); } };
   return mark;
 }
-function bindRange(el: HTMLInputElement, out: HTMLElement, fmt: (v: number) => string, get: () => number, set: (v: number) => void) {
+/** Binds a slider; returns a function that moves it from code without triggering the change handler. */
+function bindRange(el: HTMLInputElement, out: HTMLElement, fmt: (v: number) => string, get: () => number, set: (v: number) => void): (v: number) => void {
   el.value = String(get()); out.textContent = fmt(get()); fillRange(el);
   el.oninput = () => { set(+el.value); out.textContent = fmt(+el.value); fillRange(el); save(); };
+  return (v) => { el.value = String(v); out.textContent = fmt(v); fillRange(el); };
 }
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e;
 }
 
 // ---------- navigation ----------
-let page: 'studio' | 'fx' | 'engine' = 'studio';
+let page: 'studio' | 'fx' | 'engine' | 'guide' = 'studio';
 const refreshTitle = () => { $('page-title').textContent = t(`title.${page}` as Key); };
 document.querySelectorAll<HTMLButtonElement>('.nav').forEach(b => b.onclick = () => {
   document.querySelectorAll('.nav').forEach(x => x.classList.toggle('on', x === b));
@@ -194,9 +199,10 @@ async function start() {
   applyGains();
   anIn = aIn; anOut = aOut; // publish only now that every node exists
   playNode = play; margin = -1;
+  void applyMonitor(); renderGuide();
   cap.port.onmessage = (e: MessageEvent<Float32Array>) => vc.pushAudio(e.data); // fire and forget: the engine never blocks the audio thread
 }
-function stop() { stream?.getTracks().forEach(t => t.stop()); void ctx?.close(); ctx = null; stream = null; fxChain = null; playNode = null; anIn = anOut = undefined; void vc.reset(); }
+function stop() { teardownMonitor(); stream?.getTracks().forEach(t => t.stop()); void ctx?.close(); ctx = null; stream = null; fxChain = null; playNode = null; anIn = anOut = undefined; void vc.reset(); renderGuide(); }
 vc.onAudio(pcm => playNode?.port.postMessage(pcm));
 let margin = -1; // playback safety margin last sent to the worklet (ms)
 function applyGains() { if (ctx) { inGain.gain.value = S.gin / 100; outGain.gain.value = S.gout / 100; } }
@@ -269,104 +275,253 @@ vc.onStats(s => {
 });
 setInterval(renderStats, 400);
 
-// ---------- voices ----------
-const ORIGINAL: Voice = { id: 'original', name: '', path: '', hue: 220 }; // name is shown via t('now.original')
-const vname = (v: Voice) => (v.id === 'original' ? t('now.original') : v.name);
-const vkind = (v: Voice) => (v.path ? (v.rate ? t('voice.rate', { khz: +(v.rate / 1000).toFixed(1) }) : t('voice.kind')) : t('now.passthrough'));
+// ---------- voices (the library lives in the main process; this is its view) ----------
+let library: LibraryVoice[] = [];
+const activeVoice = (): LibraryVoice | null => library.find(v => v.id === S.active) ?? null; // null = Original
+const hue = (id: string) => { let x = 0; for (const c of id) x = (x * 31 + c.charCodeAt(0)) >>> 0; return x % 360; };
+const vname = (v: LibraryVoice | null) => (v ? v.name : t('now.original'));
+const vkind = (v: LibraryVoice | null) => {
+  if (!v) return t('now.passthrough');
+  const model = v.rate ? t('voice.rate', { v: v.version ?? '', khz: +(v.rate / 1000).toFixed(1) }) : t('voice.kind', { v: v.version ?? '' });
+  return [model.replace('RVC  ', 'RVC '), v.index ? t('voice.idx') : ''].filter(Boolean).join(' · ');
+};
+function avatar(v: LibraryVoice | null): HTMLElement {
+  const a = h('div', 'avatar');
+  if (v?.icon) { const img = h('img'); img.src = v.icon; img.alt = ''; a.append(img); }
+  else { a.textContent = v ? v.name.charAt(0).toUpperCase() : '●'; a.style.setProperty('--h', String(v ? hue(v.id) : 220)); }
+  return a;
+}
+function replaceInLibrary(u: LibraryVoice) { library = library.map(v => (v.id === u.id ? u : v)); }
+
 function renderVoices() {
   const list = $('voice-list'); list.replaceChildren();
-  for (const v of [ORIGINAL, ...S.voices]) {
-    const el = h('div', `voice${v.id === S.active ? ' on' : ''}`);
-    const av = h('div', 'avatar', v.id === 'original' ? '●' : v.name.charAt(0).toUpperCase()); av.style.setProperty('--h', String(v.hue));
+  for (const v of [null, ...library]) {
+    const el = h('div', `voice${(v?.id ?? 'original') === S.active ? ' on' : ''}`);
     const meta = h('div', 'meta'); meta.append(h('b', '', vname(v)), h('small', '', vkind(v)));
-    el.append(av, meta);
-    if (v.id !== 'original') {
-      const rm = h('button', 'rm', '✕'); rm.title = t('voices.remove');
-      rm.onclick = (e) => { e.stopPropagation(); S.voices = S.voices.filter(x => x.id !== v.id); if (S.active === v.id) void selectVoice(ORIGINAL); else { save(); renderVoices(); } };
-      el.append(rm);
-    }
+    el.append(avatar(v), meta);
     el.onclick = () => void selectVoice(v); list.append(el);
   }
 }
 const cleanError = (e: unknown) => (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 type LoadResult = 'ok' | 'models-missing' | 'error';
-async function selectVoice(v: Voice): Promise<LoadResult> {
+const wanted = new Set<string>(); // optional base models that some voice asked for (the v1 feature network)
+
+async function selectVoice(v: LibraryVoice | null): Promise<LoadResult> {
   try {
-    if (v.path) { toast(t('toast.loading', { n: v.name })); v.rate = (await vc.loadVoice(v.path)).sampleRate; }
-    else await vc.unloadVoice();
-    S.active = v.id; save(); renderVoices(); refreshNow();
-    if (v.path) toast(t('toast.ready', { n: v.name }));
+    if (v) {
+      toast(t('toast.loading', { n: v.name }));
+      const info = await vc.loadVoice({ path: v.file, index: v.index, name: v.name });
+      if (info.sampleRate !== v.rate || info.version !== v.version) { v = await vc.voicesUpdate(v.id, { rate: info.sampleRate, version: info.version }); replaceInLibrary(v); }
+      S.cfg.pitch = v.pitch; S.cfg.indexRate = v.index ? v.indexRate : 0; // every voice remembers its own tuning
+    } else await vc.unloadVoice();
+    S.active = v?.id ?? 'original'; save(); syncControls(); pushCfg(); renderVoices(); refreshNow(); renderVoiceControls();
+    if (v) toast(t('toast.ready', { n: v.name }));
     return 'ok';
   } catch (e) {
-    const msg = cleanError(e);
-    if (msg.startsWith('models-missing')) { await refreshModels(); toast(t('toast.needModels'), true); return 'models-missing'; }
-    toast(t('toast.modelFail', { e: msg }), true); return 'error';
+    const msg = cleanError(e), missing = /^models-missing:([^:]*):/.exec(msg);
+    if (missing) { for (const id of missing[1].split(',')) wanted.add(id); await refreshModels(); toast(t('toast.needModels'), true); return 'models-missing'; }
+    toast(t('toast.modelFail', { e: msg.replace(/^[a-z-]+: /, '') }), true); return 'error';
   }
 }
-async function addVoice(picked?: { name: string; path: string }) {
-  const p = picked ?? await vc.pickModel(); if (!p) return;
-  const v: Voice = { id: crypto.randomUUID(), name: p.name, path: p.path, hue: Math.floor(Math.random() * 360) };
-  S.voices.push(v);
-  if ((await selectVoice(v)) === 'error') { S.voices = S.voices.filter(x => x.id !== v.id); save(); renderVoices(); } // a file the engine rejects is not kept in the list
-  else save();
+
+async function importVoices(paths?: string[]) {
+  toast(t('import.working'));
+  let res; try { res = paths ? await vc.voicesImport(paths) : await vc.voicesPick(); } catch (e) { toast(t('toast.modelFail', { e: cleanError(e) }), true); return; }
+  if (!res) return;
+  library = await vc.voicesList(); renderVoices();
+  const bad = res.issues, n = res.added.length;
+  if (bad.length) toast(t('import.skipped', { n: bad.length, file: bad[0].file.split(/[\\/]/).pop() ?? '', e: bad[0].message }), !n);
+  else toast(t('import.added', { n }));
+  if (n) await selectVoice(library.find(v => v.id === res.added[0].id) ?? null);
 }
+
+// ---------- the selected voice: tuning, picture, name, index ----------
+let setPitchUi: (v: number) => void = () => {}, setIndexUi: (v: number) => void = () => {};
+function syncControls() { setPitchUi(S.cfg.pitch); setIndexUi(Math.round(S.cfg.indexRate * 100)); syncPresetButtons(); }
+let syncPresetButtons: () => void = () => {};
+function renderVoiceControls() {
+  const v = activeVoice();
+  $('voice-actions').hidden = !v;
+  $('index-row').classList.toggle('off', !v?.index);
+  $<HTMLInputElement>('index').disabled = !v?.index;
+  $('index-note').hidden = !v || !!v.index;
+}
+let rememberTimer = 0;
+function rememberTuning() { // write the sliders back to the voice, shortly after the last change
+  const v = activeVoice(); if (!v) return;
+  clearTimeout(rememberTimer);
+  rememberTimer = window.setTimeout(async () => { replaceInLibrary(await vc.voicesUpdate(v.id, { pitch: S.cfg.pitch, indexRate: v.index ? S.cfg.indexRate : v.indexRate })); }, 400);
+}
+
+$('v-rename').onclick = () => {
+  const v = activeVoice(); if (!v) return;
+  const el = $('now-name'); el.contentEditable = 'true'; el.classList.add('editing'); el.focus(); document.getSelection()?.selectAllChildren(el);
+  let finished = false;
+  const done = async (commit: boolean) => {
+    if (finished) return; finished = true;
+    el.contentEditable = 'false'; el.classList.remove('editing'); el.onblur = null; el.onkeydown = null;
+    const name = (el.textContent ?? '').trim();
+    if (commit && name && name !== v.name) replaceInLibrary(await vc.voicesUpdate(v.id, { name }));
+    renderVoices(); refreshNow();
+  };
+  el.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); void done(true); } else if (e.key === 'Escape') void done(false); };
+  el.onblur = () => void done(true);
+};
+$('v-icon').onclick = () => $<HTMLInputElement>('icon-file').click();
+$<HTMLInputElement>('icon-file').onchange = async (ev) => {
+  const input = ev.target as HTMLInputElement, file = input.files?.[0], v = activeVoice(); input.value = '';
+  if (!file || !v) return;
+  try {
+    const url = await squareIcon(file); replaceInLibrary(await vc.voicesUpdate(v.id, { icon: url })); renderVoices();
+  } catch { toast(t('toast.imageFail'), true); }
+};
+function squareIcon(file: File): Promise<string> { // a centred 128 px square, as a data URL (the page may not load blob: URLs)
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('unreadable'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('not an image'));
+      img.onload = () => {
+        const s = Math.min(img.width, img.height), c = document.createElement('canvas'); c.width = c.height = 128;
+        c.getContext('2d')!.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, 128, 128); resolve(c.toDataURL('image/png'));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+$('v-index').onclick = async () => {
+  const v = activeVoice(); if (!v) return;
+  try { const u = await vc.voicesAttachIndex(v.id); if (!u) return; replaceInLibrary(u); toast(t('toast.indexAttached')); await selectVoice(u); }
+  catch (e) { toast(t('toast.modelFail', { e: cleanError(e) }), true); }
+};
+$('v-remove').onclick = async () => {
+  const v = activeVoice(); if (!v || !confirm(t('voice.confirmRemove', { n: v.name }))) return;
+  await selectVoice(null); await vc.voicesRemove(v.id); library = await vc.voicesList(); renderVoices(); toast(t('toast.voiceRemoved'));
+};
 
 // ---------- base models (download on demand) ----------
 let modelStatus: ModelStatus[] = []; const got = new Map<string, number>();
+const neededModels = () => modelStatus.filter(m => !m.present && (!m.optional || wanted.has(m.id)));
 async function refreshModels() { modelStatus = await vc.modelsStatus(); renderModels(); }
 function renderModels(downloading = false) {
-  const missing = modelStatus.filter(m => !m.present);
+  const missing = neededModels();
   $('models').hidden = missing.length === 0;
   $('models-text').textContent = t('models.need', { mb: Math.round(missing.reduce((n, m) => n + m.size, 0) / 1e6) });
   $('models-go').hidden = downloading; $('models-cancel').hidden = !downloading; $('models-bar').hidden = !downloading;
 }
 vc.onModelProgress(p => {
   got.set(p.id, p.received);
-  const total = modelStatus.filter(m => !m.present).reduce((n, m) => n + m.size, 0) || 1;
+  const total = neededModels().reduce((n, m) => n + m.size, 0) || 1;
   const done = [...got.values()].reduce((n, v) => n + v, 0), pct = Math.min(100, Math.round((done / total) * 100));
   $('models-fill').style.width = `${pct}%`; $('models-text').textContent = t('models.progress', { pct });
 });
 $('models-go').onclick = async () => {
+  const ids = neededModels().map(m => m.id);
   got.clear(); renderModels(true);
   try {
-    await vc.downloadModels(); await refreshModels(); toast(t('models.ready'));
-    const act = S.voices.find(v => v.id === S.active); if (act) await selectVoice(act); // load the voice that was waiting for the models
+    await vc.downloadModels(ids); await refreshModels(); toast(t('models.ready'));
+    const act = activeVoice(); if (act) await selectVoice(act); // load the voice that was waiting for the models
   } catch (e) { await refreshModels(); const msg = cleanError(e); if (!/abort/i.test(msg)) toast(t('models.failed', { e: msg }), true); }
 };
 $('models-cancel').onclick = () => void vc.cancelDownload();
-$('add-voice').onclick = () => void addVoice();
+
+// ---------- adding voices: button and drag and drop (files, folders, archives) ----------
+$('add-voice').onclick = () => void importVoices();
 addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('drag'); });
 addEventListener('dragleave', () => document.body.classList.remove('drag'));
 addEventListener('drop', (e) => {
   e.preventDefault(); document.body.classList.remove('drag');
-  const f = e.dataTransfer?.files[0]; if (!f) return;
-  if (!/\.onnx$/i.test(f.name)) return toast(t('toast.needOnnx'), true);
-  void addVoice({ name: f.name.replace(/\.onnx$/i, ''), path: vc.pathFor(f) });
+  const paths = [...(e.dataTransfer?.files ?? [])].map(f => vc.pathFor(f)).filter(Boolean);
+  if (paths.length) void importVoices(paths);
 });
 
-// ---------- audio devices ----------
+// ---------- audio devices, virtual microphone, monitor ----------
+let outputs: MediaDeviceInfo[] = [];
+const CABLE = /cable input|vb-audio|hi-?fi cable|voicemeeter.*input|virtual (audio )?cable/i;
+const cableDevice = () => outputs.find(d => CABLE.test(d.label));
 async function fillAudioDevices() {
-  await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop())).catch(() => {});
+  await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(x => x.stop())).catch(() => {});
   const devs = await navigator.mediaDevices.enumerateDevices();
-  const fill = (sel: HTMLSelectElement, kind: MediaDeviceKind, cur: string) => {
-    sel.replaceChildren(...devs.filter(d => d.kind === kind).map(d => new Option(d.label || d.deviceId, d.deviceId)));
+  outputs = devs.filter(d => d.kind === 'audiooutput');
+  const fill = (sel: HTMLSelectElement, items: MediaDeviceInfo[], cur: string) => {
+    sel.replaceChildren(...items.map(d => new Option(d.label || d.deviceId, d.deviceId)));
     if (cur && [...sel.options].some(o => o.value === cur)) sel.value = cur;
   };
-  const si = $<HTMLSelectElement>('in'), so = $<HTMLSelectElement>('out');
-  fill(si, 'audioinput', S.inDev); fill(so, 'audiooutput', S.outDev); S.inDev = si.value; S.outDev = so.value;
+  const si = $<HTMLSelectElement>('in'), so = $<HTMLSelectElement>('out'), sm = $<HTMLSelectElement>('mondev');
+  fill(si, devs.filter(d => d.kind === 'audioinput'), S.inDev); fill(so, outputs, S.outDev); fill(sm, outputs, S.monDev);
+  S.inDev = si.value; S.outDev = so.value; S.monDev = sm.value;
   si.onchange = () => { S.inDev = si.value; save(); };
-  so.onchange = async () => { S.outDev = so.value; save(); if (ctx) await sinkable(ctx).setSinkId(S.outDev); };
+  so.onchange = async () => { S.outDev = so.value; save(); if (ctx) await sinkable(ctx).setSinkId(S.outDev); renderCable(); };
+  sm.onchange = () => { S.monDev = sm.value; save(); void applyMonitor(); };
+  renderCable();
 }
+navigator.mediaDevices.addEventListener('devicechange', () => void fillAudioDevices()); // e.g. the user just installed the virtual cable
+
+async function useCable() {
+  const c = cableDevice(); if (!c) return;
+  S.outDev = c.deviceId; $<HTMLSelectElement>('out').value = c.deviceId; save();
+  if (ctx) await sinkable(ctx).setSinkId(S.outDev);
+  renderCable();
+}
+function renderCable() {
+  const box = $('cable'), c = cableDevice();
+  box.replaceChildren(); box.className = 'cable';
+  if (!c) {
+    box.classList.add('warn'); box.append(h('div', '', t('cable.none')));
+    const row = h('div', 'row'), b = h('button', 'btn small', t('cable.how')); b.onclick = () => goToPage('guide'); row.append(b); box.append(row);
+  } else if (S.outDev === c.deviceId) { box.classList.add('ok'); box.append(h('div', '', t('cable.ready', { n: c.label.replace(/\s*\(.*\)$/, '') }))); }
+  else {
+    box.append(h('div', '', t('cable.found', { n: c.label.replace(/\s*\(.*\)$/, '') })));
+    const row = h('div', 'row'), b = h('button', 'btn small', t('cable.use')); b.onclick = () => void useCable(); row.append(b); box.append(row);
+  }
+  renderGuide();
+}
+
+// hear yourself: the same signal into a second device, through a media element (an AudioContext has one output only)
+let monEl: (HTMLAudioElement & { setSinkId(id: string): Promise<void> }) | null = null, monGain: GainNode | null = null;
+function teardownMonitor() {
+  try { monGain?.disconnect(); } catch { /* already gone */ }
+  monEl?.pause(); if (monEl) monEl.srcObject = null; monEl = null; monGain = null;
+}
+async function applyMonitor() {
+  teardownMonitor();
+  if (!ctx || !fxChain || !S.monitor || !S.monDev) return;
+  const dest = ctx.createMediaStreamDestination(); monGain = ctx.createGain(); monGain.gain.value = S.monVol / 100;
+  fxChain.output.connect(monGain); monGain.connect(dest);
+  const el = new Audio() as NonNullable<typeof monEl>; el.srcObject = dest.stream; monEl = el;
+  try { await el.setSinkId(S.monDev); await el.play(); } catch (e) { toast(t('toast.audioFail', { e: (e as Error).message }), true); }
+}
+
+// ---------- the "Connect" guide ----------
+function goToPage(p: typeof page) { document.querySelector<HTMLButtonElement>(`.nav[data-page="${p}"]`)?.click(); }
+function renderGuide() {
+  const c = cableDevice();
+  $('g1').classList.toggle('ok', !!c); $('g2').classList.toggle('ok', !!c && S.outDev === c.deviceId); $('g3').classList.toggle('ok', !!ctx);
+  $('g-use').hidden = !c || S.outDev === c.deviceId; $('g-get').hidden = !!c;
+}
+function renderGuideSteps() {
+  const box = $('guide-steps'); box.replaceChildren();
+  for (let n = 0; n <= 6; n++) {
+    const s = h('div', 'step'); s.append(h('h3', '', t(`guide.s${n}` as Key)));
+    for (const line of t(`guide.s${n}b` as Key).split('|')) s.append(h('p', '', line));
+    box.append(s);
+  }
+}
+$('g-get').onclick = () => void vc.openLink('vbcable');
+$('g-sound').onclick = () => void vc.openLink('sound');
+$('g-use').onclick = () => void useCable();
 
 // ---------- language ----------
 function refreshNow() {
-  const v = [ORIGINAL, ...S.voices].find(x => x.id === S.active) ?? ORIGINAL;
+  const v = activeVoice();
   $('now-name').textContent = vname(v); $('now-sub').textContent = vkind(v);
 }
 function applyLang() {
   setLang(S.lang); applyStatic();
   $('lang').textContent = S.lang === 'ru' ? 'EN' : 'RU'; // the button shows the language you will switch to
-  refreshTitle(); refreshNow(); renderVoices(); renderFx(); renderDevices(); renderModels(); setRunning(!!ctx);
+  refreshTitle(); refreshNow(); renderVoices(); renderFx(); renderDevices(); renderModels(); renderCable(); renderGuideSteps(); setRunning(!!ctx);
   document.querySelectorAll<HTMLButtonElement>('#chunk button').forEach(b => { b.textContent = `${b.dataset.v} ${t('ms')}`; });
   $('o-threads').textContent = S.threads === 0 ? t('eng.auto') : String(S.threads);
   $('pill-engine').lastElementChild!.textContent = engineShort || t('pill.loading');
@@ -378,7 +533,9 @@ $('lang').onclick = () => { S.lang = S.lang === 'ru' ? 'en' : 'ru'; save(); appl
 async function init() {
   bindRange($<HTMLInputElement>('gin'), $('o-gin'), v => `${v}%`, () => S.gin, v => { S.gin = v; applyGains(); });
   bindRange($<HTMLInputElement>('gout'), $('o-gout'), v => `${v}%`, () => S.gout, v => { S.gout = v; applyGains(); });
-  bindRange($<HTMLInputElement>('pitch'), $('o-pitch'), v => (v > 0 ? `+${v}` : String(v)), () => S.cfg.pitch, v => { S.cfg.pitch = v; syncPresets(); pushCfg(); });
+  bindRange($<HTMLInputElement>('monvol'), $('o-monvol'), v => `${v}%`, () => S.monVol, v => { S.monVol = v; if (monGain) monGain.gain.value = v / 100; });
+  setPitchUi = bindRange($<HTMLInputElement>('pitch'), $('o-pitch'), v => (v > 0 ? `+${v}` : String(v)), () => S.cfg.pitch, v => { S.cfg.pitch = v; syncPresetButtons(); pushCfg(); rememberTuning(); });
+  setIndexUi = bindRange($<HTMLInputElement>('index'), $('o-index'), v => `${v}%`, () => Math.round(S.cfg.indexRate * 100), v => { S.cfg.indexRate = v / 100; pushCfg(); rememberTuning(); });
   bindRange($<HTMLInputElement>('threads'), $('o-threads'), v => (v === 0 ? t('eng.auto') : String(v)), () => S.threads, v => { S.threads = v; });
   $('threads').onchange = () => void chooseDevice(S.device); // recreate the session with the new thread count
   const modeOf = (v: string) => (['150', '200', '300'].includes(v) ? v : '');
@@ -390,20 +547,24 @@ async function init() {
     const el = $<HTMLInputElement>(key); el.checked = S[key];
     el.onchange = () => { S[key] = el.checked; save(); if (ctx) toast(t('toast.restart')); };
   }
-  const syncPresets = () => document.querySelectorAll<HTMLButtonElement>('#presets button').forEach(b => b.classList.toggle('on', +(b.dataset.p ?? 0) === S.cfg.pitch));
+  const mon = $<HTMLInputElement>('monitor'); mon.checked = S.monitor; $('monitor-box').hidden = !S.monitor;
+  mon.onchange = () => { S.monitor = mon.checked; $('monitor-box').hidden = !S.monitor; save(); void applyMonitor(); };
+  syncPresetButtons = () => document.querySelectorAll<HTMLButtonElement>('#presets button').forEach(b => b.classList.toggle('on', +(b.dataset.p ?? 0) === S.cfg.pitch));
   $('presets').onclick = (e) => {
     const b = (e.target as HTMLElement).closest('button'); if (!b) return;
     const p = $<HTMLInputElement>('pitch'); p.value = b.dataset.p ?? '0'; p.dispatchEvent(new Event('input'));
   };
-  syncPresets(); applyLang();
+  syncPresetButtons(); applyLang();
 
+  library = await vc.voicesList(); renderVoices();
   devices = await vc.listDevices();
   if (!devices.some(d => d.id === S.device)) S.device = (devices.find(d => d.kind === 'gpu') ?? devices[0]).id;
   renderDevices(); await chooseDevice(S.device);
   await fillAudioDevices(); pushCfg(); await refreshModels();
-  const act = [ORIGINAL, ...S.voices].find(v => v.id === S.active) ?? ORIGINAL;
-  // a saved voice that cannot be loaded (moved file, unsupported model) must not stay selected while audio passes through unprocessed
-  if ((await selectVoice(act)) === 'error') { S.active = ORIGINAL.id; save(); renderVoices(); refreshNow(); }
+  const act = activeVoice();
+  // a saved voice that cannot be loaded (deleted, unsupported) must not stay selected while audio passes through unprocessed
+  if ((await selectVoice(act)) === 'error') { S.active = 'original'; save(); renderVoices(); refreshNow(); renderVoiceControls(); }
+  renderVoiceControls(); renderGuide();
   requestAnimationFrame(frame);
 }
 void init();

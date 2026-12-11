@@ -11,6 +11,7 @@
     <button class="nav on" data-page="studio"><svg viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11z"/></svg><span data-i18n="nav.studio"></span></button>
     <button class="nav" data-page="fx"><svg viewBox="0 0 24 24"><path d="M7 3h2v8H7zm4 4h2v14h-2zm4-2h2v10h-2zM3 13h2v8H3zm16 0h2v8h-2z"/></svg><span data-i18n="nav.fx"></span></button>
     <button class="nav" data-page="engine"><svg viewBox="0 0 24 24"><path d="M9 2v2H7a2 2 0 0 0-2 2v2H3v2h2v4H3v2h2v2a2 2 0 0 0 2 2h2v2h2v-2h4v2h2v-2h2a2 2 0 0 0 2-2v-2h2v-2h-2v-4h2V8h-2V6a2 2 0 0 0-2-2h-2V2h-2v2h-4V2zM7 6h10v12H7zm3 3v6h4V9z"/></svg><span data-i18n="nav.engine"></span></button>
+    <button class="nav" data-page="guide"><svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 17h-2v-2h2zm2.1-7.8-.9.9c-.7.7-1.2 1.3-1.2 2.9h-2v-.5c0-1 .4-2 1.1-2.7l1.2-1.3c.4-.3.6-.8.6-1.4 0-1.1-.9-2-2-2s-2 .9-2 2H8a4 4 0 0 1 8 0c0 .9-.4 1.7-.9 2.1z"/></svg><span data-i18n="nav.guide"></span></button>
     <div class="rail-foot"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>V</kbd><small data-i18n="hotkey.hint"></small></div>
   </nav>
 
@@ -62,10 +63,23 @@
         <h3 data-i18n="set.audio"></h3>
         <label class="field"><span data-i18n="set.mic"></span><select id="in"></select></label>
         <label class="field"><span><span data-i18n="set.out"></span> <em data-i18n="set.outHint"></em></span><select id="out"></select></label>
+        <div class="cable" id="cable"></div>
         <label class="slider"><span data-i18n="set.gin"></span><output id="o-gin">100%</output><input type="range" id="gin" min="0" max="200" value="100"></label>
         <label class="slider"><span data-i18n="set.gout"></span><output id="o-gout">100%</output><input type="range" id="gout" min="0" max="200" value="100"></label>
+        <label class="switch"><input type="checkbox" id="monitor"><i></i><span data-i18n="set.monitor"></span></label>
+        <div id="monitor-box" hidden>
+          <label class="field"><span data-i18n="set.monDev"></span><select id="mondev"></select></label>
+          <label class="slider"><span data-i18n="set.monVol"></span><output id="o-monvol">100%</output><input type="range" id="monvol" min="0" max="200" value="100"></label>
+        </div>
         <h3 data-i18n="set.voice"></h3>
         <label class="slider"><span data-i18n="set.pitch"></span><output id="o-pitch">0</output><input type="range" id="pitch" min="-24" max="24" step="1" value="0"></label>
+        <label class="slider" id="index-row"><span data-i18n="set.index"></span><output id="o-index">0%</output><input type="range" id="index" min="0" max="100" value="0"></label>
+        <p class="hint tight" id="index-note" data-i18n="set.indexNone" hidden></p>
+        <div class="actions" id="voice-actions" hidden>
+          <button class="btn small" id="v-rename" data-i18n="voice.rename"></button><button class="btn small" id="v-icon" data-i18n="voice.picture"></button>
+          <button class="btn small" id="v-index" data-i18n="voice.attach"></button><button class="btn small danger" id="v-remove" data-i18n="voices.remove"></button>
+        </div>
+        <input type="file" id="icon-file" accept="image/*" hidden>
         <h3 data-i18n="set.mic"></h3>
         <label class="switch"><input type="checkbox" id="ns" checked><i></i><span data-i18n="set.ns"></span></label>
         <label class="switch"><input type="checkbox" id="ec"><i></i><span data-i18n="set.ec"></span></label>
@@ -76,6 +90,19 @@
     <section class="page" id="page-fx">
       <div class="presets fx-presets" id="fx-presets"></div>
       <div class="fx-grid" id="fx-grid"></div>
+    </section>
+
+    <!-- CONNECT -->
+    <section class="page" id="page-guide">
+      <div class="guide">
+        <div class="card">
+          <h2 data-i18n="guide.check"></h2>
+          <p class="hint nomt" data-i18n="guide.why"></p>
+          <ul class="checks"><li id="g1" data-i18n="guide.c1"></li><li id="g2" data-i18n="guide.c2"></li><li id="g3" data-i18n="guide.c3"></li></ul>
+          <div class="row"><button class="btn" id="g-get" data-i18n="guide.get"></button><button class="btn" id="g-use" data-i18n="cable.use"></button><button class="btn ghost" id="g-sound" data-i18n="guide.sound"></button></div>
+        </div>
+        <div id="guide-steps"></div>
+      </div>
     </section>
 
     <!-- ENGINE -->
