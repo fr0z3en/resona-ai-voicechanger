@@ -1,12 +1,13 @@
 // Builds a tiny ONNX model (one MatMul) by hand so we can time a device without shipping a model file.
-const varint = (n: number) => { const o: number[] = []; while (n > 127) { o.push((n & 127) | 128); n = Math.floor(n / 128); } o.push(n); return Buffer.from(o); };
-const tag = (f: number, w: number) => varint((f << 3) | w);
-const field = (f: number, p: Buffer) => Buffer.concat([tag(f, 2), varint(p.length), p]);
-const str = (f: number, s: string) => field(f, Buffer.from(s));
-const int = (f: number, n: number) => Buffer.concat([tag(f, 0), varint(n)]);
+export const varint = (n: number) => { const o: number[] = []; while (n > 127) { o.push((n & 127) | 128); n = Math.floor(n / 128); } o.push(n); return Buffer.from(o); };
+export const tag = (f: number, w: number) => varint((f << 3) | w);
+export const field = (f: number, p: Buffer) => Buffer.concat([tag(f, 2), varint(p.length), p]);
+export const str = (f: number, s: string) => field(f, Buffer.from(s));
+export const int = (f: number, n: number) => Buffer.concat([tag(f, 0), varint(n)]);
 
-function valueInfo(name: string, dims: number[]): Buffer {
-  const shape = Buffer.concat(dims.map(d => field(1, int(1, d))));
+/** dims: a number is a fixed size, a string is a named dynamic dimension. */
+export function valueInfo(name: string, dims: (number | string)[]): Buffer {
+  const shape = Buffer.concat(dims.map(d => field(1, typeof d === 'number' ? int(1, d) : str(2, d))));
   const tensorType = Buffer.concat([int(1, 1), field(2, shape)]); // elem_type FLOAT
   return Buffer.concat([str(1, name), field(2, field(1, tensorType))]);
 }

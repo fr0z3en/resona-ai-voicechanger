@@ -10,9 +10,10 @@ export interface RealtimeParams {
   crossfadeMs: number;   // overlap used to join consecutive steps
   searchMs: number;      // SOLA search range, about one pitch period of the lowest voice
   pitchShift: number;    // semitones
+  indexRate: number;     // 0..1, needs an index file on the voice
   silenceDb: number;     // below this level a chunk is not converted at all (saves GPU time and removes breath noise)
 }
-export const defaultParams: RealtimeParams = { chunkMs: 200, extraMs: 500, synthExtraMs: 200, lookMs: 80, crossfadeMs: 24, searchMs: 16, pitchShift: 0, silenceDb: -50 };
+export const defaultParams: RealtimeParams = { chunkMs: 200, extraMs: 500, synthExtraMs: 200, lookMs: 80, crossfadeMs: 24, searchMs: 16, pitchShift: 0, indexRate: 0, silenceDb: -50 };
 
 /** stepMs / rtf / maxMs describe steps that actually ran the network (silent chunks are not converted and not counted). */
 export interface RealtimeStats { stepMs: number; maxMs: number; rtf: number; steps: number; skipped: number; silent: number }
@@ -100,7 +101,7 @@ export class RealtimeConverter {
     if (10 * Math.log10(e / fresh.length + 1e-12) < p.silenceDb) { this.tail = null; this.stats.silent++; return new Float32Array(chunk48); }
 
     const t0 = performance.now();
-    const converted = await this.pipeline.convert(this.slice(t - extra16, t + chunk16 + look16), { pitchShift: p.pitchShift, skipMs: p.extraMs - p.synthExtraMs });
+    const converted = await this.pipeline.convert(this.slice(t - extra16, t + chunk16 + look16), { pitchShift: p.pitchShift, indexRate: p.indexRate, skipMs: p.extraMs - p.synthExtraMs });
     const ms = performance.now() - t0, s = this.stats;
     s.steps++; s.stepMs = s.steps === 1 ? ms : s.stepMs * 0.8 + ms * 0.2; s.maxMs = Math.max(s.maxMs, ms); s.rtf = s.stepMs / p.chunkMs;
     this.slow = ms > p.chunkMs * 0.95 ? this.slow + 1 : 0;
