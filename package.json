@@ -1,0 +1,82 @@
+{
+  "name": "resona",
+  "version": "0.1.0",
+  "description": "Realtime AI voice changer (RVC via ONNX) for Windows: Electron + TypeScript, GPU via DirectML, one-click installer",
+  "main": "dist/main/main.js",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node build/build.mjs",
+    "start": "npm run build && electron .",
+    "test": "node build/test.mjs && node --test \"dist-test/*.test.js\"",
+    "check": "npm run typecheck && npm run build && npm test",
+    "dist": "npm run build && electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {
+    "onnxruntime-node": "^1.31.1"
+  },
+  "build": {
+    "appId": "dev.resona.app",
+    "productName": "Resona",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**",
+      "package.json",
+      "!**/*.map"
+    ],
+    "asarUnpack": [
+      "**/node_modules/onnxruntime-node/**"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "Resona-Setup-${version}.exe"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "Resona"
+    }
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true,
+    "onnxruntime-node@1.31.1": true,
+    "electron-winstaller@5.4.0": true,
+    "electron@45.7.0": true
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/fr0z3en/resona-ai-voicechanger#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fr0z3en/resona-ai-voicechanger.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fr0z3en/resona-ai-voicechanger/issues"
+  },
+  "keywords": [
+    "voice-changer",
+    "rvc",
+    "onnx",
+    "directml",
+    "electron",
+    "typescript",
+    "realtime-audio",
+    "webaudio"
+  ],
+  "engines": {
+    "node": ">=24"
+  }
+}
