@@ -1,0 +1,36 @@
+name: Release
+
+# Pushing a tag like v0.2.0 builds the Windows installer and attaches it,
+# together with its SHA-256, to a draft GitHub release for review.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run dist
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem release/Resona-Setup-*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content release/SHA256.txt
+      - name: Draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" release/Resona-Setup-*.exe release/SHA256.txt `
+            --draft --prerelease --title "Resona ${{ github.ref_name }}" --generate-notes
