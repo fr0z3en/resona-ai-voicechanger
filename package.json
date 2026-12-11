@@ -10,7 +10,7 @@
     "start": "npm run build && electron .",
     "test": "node build/test.mjs && node --test --test-concurrency=1 --test-force-exit \"dist-test/*.test.js\"",
     "check": "npm run typecheck && npm run build && npm test",
-    "dist": "npm run build && electron-builder --win nsis",
+    "dist": "npm run build && electron-builder --win nsis --publish never",
     "tools": "node build/tools.mjs"
   },
   "devDependencies": {
